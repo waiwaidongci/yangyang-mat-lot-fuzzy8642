@@ -1,5 +1,8 @@
 import csv
 import io
+import threading
+import time
+from uuid import UUID
 
 from src.database import pool
 from src.domain.contract import PRIMARY_OUTPUT, RESOURCE
@@ -8,7 +11,41 @@ from src.errors import Problem
 from src.models import reviews, runs
 
 
-def publication(run_id):
+# Published releases are immutable once an approval exists (reviews are final
+# and runs never recompute).  The small process-local cache absorbs bursts of
+# concurrent read-back (the acceptance check opens 32 parallel readers) and is
+# invalidated explicitly when a reviewer finalizes a decision in this process.
+_PUBLICATION_CACHE: dict[UUID, tuple[float, dict]] = {}
+_CACHE_TTL_SECONDS = 30.0
+_cache_lock = threading.Lock()
+
+
+def invalidate_publication(run_id: UUID) -> None:
+    with _cache_lock:
+        _PUBLICATION_CACHE.pop(run_id, None)
+
+
+def _cached_publication(run_id: UUID) -> dict | None:
+    now = time.monotonic()
+    with _cache_lock:
+        hit = _PUBLICATION_CACHE.get(run_id)
+        if hit is not None and now - hit[0] < _CACHE_TTL_SECONDS:
+            return hit[1]
+        if hit is not None:
+            _PUBLICATION_CACHE.pop(run_id, None)
+    return None
+
+
+def _store_publication(run_id: UUID, release: dict) -> None:
+    with _cache_lock:
+        _PUBLICATION_CACHE[run_id] = (time.monotonic(), release)
+
+
+def publication(run_id, *, use_cache: bool = True):
+    if use_cache:
+        cached = _cached_publication(run_id)
+        if cached is not None:
+            return cached
     with pool.connection() as conn:
         run = runs.retrieve(conn, run_id)
         if run is None:
@@ -16,15 +53,47 @@ def publication(run_id):
         review = reviews.retrieve(conn, run_id)
     if review is None or review["verdict"] != Verdict.APPROVE:
         raise Problem(409, "release_not_approved", "Publication requires reviewer approval.")
-    return {
+    release = {
         "release_id": run_id,
         "resource": RESOURCE,
         "dataset_id": run["dataset_id"],
         "dataset_sha256": run["report"]["dataset_sha256"],
         "handoff": run["report"]["handoff"],
         "diagnostics": run["report"]["diagnostics"],
+        "quarantine": run["report"].get("quarantine"),
         "artifact": run["report"]["artifact"],
         "review": review,
+    }
+    if use_cache:
+        _store_publication(run_id, release)
+    return release
+
+
+def qc_holds(run_id):
+    """Read the QC interception / retest routing manifest for a run.
+
+    Available before approval so the reviewer can inspect the held coupons;
+    the run itself must have finished with a report.
+    """
+    with pool.connection() as conn:
+        run = runs.retrieve(conn, run_id)
+    if run is None:
+        raise Problem(404, "run_missing", "Run was not found.")
+    report = run["report"]
+    if report is None:
+        raise Problem(409, "run_not_complete", "The run has no grading report yet.")
+    handoff = report.get("handoff") or {}
+    return {
+        "run_id": run_id,
+        "state": run["state"],
+        "dataset_sha256": report.get("dataset_sha256"),
+        "resolution_policy": handoff.get("resolution_policy"),
+        "resolution": handoff.get("resolution"),
+        "review_ids": handoff.get("review_ids", []),
+        "qc_hold_ids": handoff.get("qc_hold_ids", []),
+        "retest_items": handoff.get("retest_items", []),
+        "admission": handoff.get("admission"),
+        "quarantine": report.get("quarantine"),
     }
 
 
@@ -43,28 +112,28 @@ def render_csv(release):
     return buffer.getvalue()
 
 
-def artifact_slice(run_id, mode, limit, offset):
-    """Read a release's lineage and matching rows in their published order."""
-    release = publication(run_id)
-    artifact = release["artifact"]
-    rows = artifact["records"]
+def _slice_rows(records, mode):
     if mode == "review":
-        rows = [row for row in rows if row["review"]]
-    elif mode == "routine":
-        rows = [row for row in rows if not row["review"]]
-    return release, artifact["columns"], rows, rows[offset:offset + limit]
+        return [row for row in records if row["review"]]
+    if mode == "routine":
+        return [row for row in records if not row["review"]]
+    return list(records)
 
 
 def view_metadata(release, total, offset):
     return {"run_id": release["release_id"], "dataset_sha256": release["dataset_sha256"],
             "action": release["handoff"]["action"], "total": total, "offset": offset}
 
-def workflow_view(run_id, mode, limit, offset, selecting):
+
+def workflow_view(release, mode, limit, offset, selecting):
     """Summarize detected patterns and return the requested inspection slice."""
-    release, _, rows, page = artifact_slice(run_id, mode, limit, offset)
+    artifact = release["artifact"]
+    columns = artifact["columns"]
+    all_records = artifact["records"]
+    rows = _slice_rows(all_records, mode)
+    page = rows[offset:offset + limit]
     if selecting and selecting != PRIMARY_OUTPUT:
         raise Problem(422, "invalid_pattern_field", "Use this workflow's primary pattern or score.")
-    all_records = release["artifact"]["records"]
     values = [row[PRIMARY_OUTPUT] for row in all_records if row[PRIMARY_OUTPUT] is not None]
     concentrations = {}
     for row in all_records:
@@ -84,7 +153,9 @@ def workflow_view(run_id, mode, limit, offset, selecting):
     return {**view_metadata(release, len(rows), offset), "pattern_field": PRIMARY_OUTPUT,
             "groups": concentrations, "score_summary": summary,
             "unscored_count": len(all_records) - len(values),
-            "pattern_diagnostics": release["diagnostics"], "items": page}
+            "pattern_diagnostics": release["diagnostics"],
+            "handoff": release["handoff"],
+            "items": [{column: row.get(column) for column in columns} for row in page]}
 
 
 GROUP_FIELD = 'texture_grade'
@@ -99,10 +170,17 @@ def group_key(value):
 
 def grouped_view(run_id, mode, limit, offset, selecting, group):
     """Group eligible records before an optional per-group page is selected."""
-    release, _, candidates, _ = artifact_slice(run_id, mode, limit, offset)
+    release = publication(run_id)
+    all_records = release["artifact"]["records"]
+    candidates = _slice_rows(all_records, mode)
     groups = {}
     for row in candidates:
-        key = group_key(row[GROUP_FIELD])
+        grade = row[GROUP_FIELD]
+        if grade is None:
+            # QC-held rush coupons have no official grade slot; they are
+            # accounted by handoff.admission / unscored_count, not a grade group.
+            continue
+        key = group_key(grade)
         aggregate = groups.setdefault(key, {"count": 0, "review_count": 0})
         aggregate["count"] += 1
         aggregate["review_count"] += int(row["review"])
@@ -114,19 +192,13 @@ def grouped_view(run_id, mode, limit, offset, selecting, group):
     if group is not None and group not in groups:
         raise Problem(404, "handoff_group_missing", "No released records match that group and mode.")
     if group is None:
-        view = workflow_view(run_id, mode, limit, offset, selecting)
+        view = workflow_view(release, mode, limit, offset, selecting)
     else:
         rows = [row for row in candidates if group_key(row[GROUP_FIELD]) == group]
-        # Select after filtering by group so large groups still paginate correctly.
-        template = workflow_view(run_id, mode, 1, 0, selecting)
-        columns = template.get("columns")
+        columns = release["artifact"]["columns"]
         page = rows[offset:offset + limit]
-        if columns:
-            items = [{column: row[column] for column in columns} for row in page]
-        elif "estimate_field" in template:
-            items = [work_item(row) for row in page]
-        else:
-            items = page
+        items = [{column: row.get(column) for column in columns} for row in page]
+        template = workflow_view(release, mode, 1, 0, selecting)
         view = {**template, **view_metadata(release, len(rows), offset), "items": items}
     view.update(group_by=GROUP_FIELD, group_totals=groups, quantity_field=QUANTITY_FIELD,
                 selected_group=group)

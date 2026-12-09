@@ -29,6 +29,7 @@ def process_one():
             "observations": dataset["row_count"],
             "metrics": result["metrics"],
             "diagnostics": result["diagnostics"],
+            "quarantine": result.get("quarantine"),
             "handoff": decision.handoff(result),
             "artifact": {"columns": list(records[0]), "records": records},
         }

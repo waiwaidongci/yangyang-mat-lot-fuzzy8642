@@ -13,16 +13,31 @@ SAMPLE_FILE = 'mat-grip-crossline-Q8.csv'
 MIN_ROWS = 35
 
 
+# Graded measurement channels, always ordered low-grade -> high-grade direction.
+CHANNELS = ("dry_grip", "wet_grip", "relief_mm", "recovery_pct")
+
+# Contract envelope of every accepted reading.  A coupon that reaches the top
+# of this envelope while the batch's three grade populations sit far below is a
+# 冲顶片 (ceiling-rush coupon): it is screened for QC retest rather than allowed
+# to move a grade centre or occupy a grade slot.
+CHANNEL_BOUNDS = {
+    "dry_grip": (0.05, 2.0),
+    "wet_grip": (0.02, 1.6),
+    "relief_mm": (0.03, 5.0),
+    "recovery_pct": (0.0, 100.0),
+}
+
+
 PRIMARY_OUTPUT = 'texture_grade'
 
 
 class Observation(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False, strict=True)
     id: str = Field(min_length=1, max_length=48, pattern=r"^[A-Za-z0-9._-]+$")
-    dry_grip: float = Field(ge=0.05, le=2)
-    wet_grip: float = Field(ge=0.02, le=1.6)
-    relief_mm: float = Field(ge=0.03, le=5)
-    recovery_pct: float = Field(ge=0, le=100)
+    dry_grip: float = Field(ge=CHANNEL_BOUNDS["dry_grip"][0], le=CHANNEL_BOUNDS["dry_grip"][1])
+    wet_grip: float = Field(ge=CHANNEL_BOUNDS["wet_grip"][0], le=CHANNEL_BOUNDS["wet_grip"][1])
+    relief_mm: float = Field(ge=CHANNEL_BOUNDS["relief_mm"][0], le=CHANNEL_BOUNDS["relief_mm"][1])
+    recovery_pct: float = Field(ge=CHANNEL_BOUNDS["recovery_pct"][0], le=CHANNEL_BOUNDS["recovery_pct"][1])
 
 
 class Parameters(BaseModel):

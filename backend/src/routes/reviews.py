@@ -18,6 +18,12 @@ def read_review(run_id: UUID, _user=Depends(current_user)):
     return reviews.read(run_id)
 
 
+@router.get("/qc-holds")
+def read_qc_holds(run_id: UUID, _user=Depends(current_user)):
+    """QC interception list: ceiling-rush coupons and their retest routing."""
+    return exports.qc_holds(run_id)
+
+
 @router.put("/review", response_model=ReviewItem)
 def submit_review(run_id: UUID, data: ReviewInput, user=Depends(require(Role.REVIEWER))):
     return reviews.decide(run_id, user["id"], data)
